@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass, field
 
@@ -16,14 +17,39 @@ TESSERACT_CANDIDATES = [
 ]
 
 
-def find_tesseract() -> str | None:
+def _bundle_dirs() -> list[str]:
+    """Каталоги, где может лежать встроенный движок: рядом с exe и в исходниках."""
+    dirs = []
+    if getattr(sys, "frozen", False):          # собранный exe (PyInstaller)
+        dirs.append(getattr(sys, "_MEIPASS", os.path.dirname(sys.executable)))
+        dirs.append(os.path.dirname(sys.executable))
+    else:                                       # запуск из исходников
+        dirs.append(os.path.join(os.path.dirname(os.path.dirname(__file__)), "vendor"))
+    return dirs
+
+
+def resolve_tesseract() -> tuple[str | None, str | None]:
+    """Возвращает (путь к tesseract.exe, папка tessdata или None).
+
+    Приоритет у встроенного движка (работает без установки Tesseract у пользователя),
+    затем — системная установка.
+    """
+    for base in _bundle_dirs():
+        exe = os.path.join(base, "tesseract", "tesseract.exe")
+        if os.path.exists(exe):
+            tessdata = os.path.join(base, "tesseract", "tessdata")
+            return exe, (tessdata if os.path.isdir(tessdata) else None)
     p = shutil.which("tesseract")
     if p:
-        return p
+        return p, None
     for c in TESSERACT_CANDIDATES:
         if os.path.exists(c):
-            return c
-    return None
+            return c, None
+    return None, None
+
+
+def find_tesseract() -> str | None:
+    return resolve_tesseract()[0]
 
 
 @dataclass
@@ -105,14 +131,14 @@ def _load_pdf(path: str) -> LoadedDoc:
     ocr_used = False
     # если текстового слоя почти нет — это скан, включаем OCR
     if total_chars < 25 * len(pages):
-        tess = find_tesseract()
+        tess, tessdata = resolve_tesseract()
         if tess is None:
             doc.close()
             raise RuntimeError(
-                "PDF без текстового слоя (скан), а Tesseract OCR не найден.\n"
-                "Установите Tesseract или обработайте файл вручную."
+                "PDF без текстового слоя (скан), а движок OCR не найден.\n"
+                "Обработайте файл вручную или используйте сборку со встроенным OCR."
             )
-        pages = [_ocr_page(doc, i, tess) for i in range(len(doc))]
+        pages = [_ocr_page(doc, i, tess, tessdata) for i in range(len(doc))]
         ocr_used = True
         warnings.append("Текст получен через OCR — возможны ошибки распознавания")
     doc.close()
@@ -120,15 +146,18 @@ def _load_pdf(path: str) -> LoadedDoc:
     return LoadedDoc(path, "pdf", text, ocr_used=ocr_used, warnings=warnings)
 
 
-def _ocr_page(doc, page_index: int, tesseract: str) -> str:
+def _ocr_page(doc, page_index: int, tesseract: str,
+              tessdata: str | None = None) -> str:
     page = doc[page_index]
     pix = page.get_pixmap(dpi=300)
     with tempfile.TemporaryDirectory() as td:
         img = os.path.join(td, "page.png")
         pix.save(img)
+        cmd = [tesseract, img, "stdout", "-l", "rus+eng", "--psm", "4"]
+        if tessdata:
+            cmd += ["--tessdata-dir", tessdata]
         res = subprocess.run(
-            [tesseract, img, "stdout", "-l", "rus+eng", "--psm", "4"],
-            capture_output=True, timeout=180,
+            cmd, capture_output=True, timeout=180,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     return res.stdout.decode("utf-8", errors="replace")
