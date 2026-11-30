@@ -147,6 +147,38 @@ def main():
     check("адрес в URL-кодировке удалён",
           b"y%25252540example" not in package_bytes(out3) and not leaks3, leaks3)
 
+
+    banner("Режим правок, объединённые ячейки, сноски")
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+    d = docx.Document()
+    par = d.add_paragraph("Договор подписал ")
+    par._p.append(parse_xml(
+        f'<w:ins {nsdecls("w")} w:id="1" w:author="Сидоров С.С." w:date="2026-11-30T00:00:00Z">'
+        '<w:r><w:t>Сидоров Сергей Семёнович</w:t></w:r></w:ins>'))
+    par._p.append(parse_xml(
+        f'<w:del {nsdecls("w")} w:id="2" w:author="Сидоров С.С." w:date="2026-11-30T00:00:00Z">'
+        '<w:r><w:delText>Кузнецов Кирилл Игоревич</w:delText></w:r></w:del>'))
+    t = d.add_table(rows=2, cols=2)
+    t.cell(0, 0).merge(t.cell(1, 0)).text = "Ответственный"
+    t.cell(0, 1).text = "Петрова Анна Викторовна"
+    t.cell(1, 1).text = "Морозова Ольга Ивановна"
+    p4 = os.path.join(tmp, "rev.docx")
+    d.save(p4)
+    ld = readers.load(p4)
+    check("вставленный текст прочитан", "Сидоров Сергей Семёнович" in ld.text, ld.text)
+    check("удалённый текст не читается и не остаётся", "Кузнецов" not in ld.text, ld.text)
+    check("объединённая ячейка один раз", ld.text.count("Ответственный") == 1, ld.text)
+    check("обе ячейки второго столбца прочитаны",
+          "Петрова Анна Викторовна" in ld.text and "Морозова Ольга Ивановна" in ld.text, ld.text)
+    es = engine.Analyzer().detect(ld.text)
+    engine.apply_tags(es, TagRegistry())
+    out4 = os.path.join(tmp, "rev.anon.docx")
+    leaks4 = writers.save_anonymized(ld, es, out4)
+    blob = package_bytes(out4).decode("utf-8", "replace")
+    for name in ("Сидоров Сергей", "Кузнецов", "Петрова", "Морозова", "Сидоров С.С."):
+        check("в пакете нет: " + name, name not in blob, leaks4)
+
     print(f"\nПроверок: {passed}\nВСЕ ТЕСТЫ ПРОЙДЕНЫ")
 
 

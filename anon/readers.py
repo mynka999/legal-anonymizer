@@ -95,6 +95,8 @@ def _iter_paragraphs(container, _seen=None):
     """Все параграфы: тело, таблицы (рекурсивно). Объединённые ячейки — один раз."""
     from docx.table import Table
     from docx.text.paragraph import Paragraph
+    # храним сами элементы <w:tc>, а не id(): элементы живут в множестве, поэтому
+    # прокси lxml не пересоздаются и разные ячейки не путаются
     seen = set() if _seen is None else _seen
     for child in container.iter_inner_content():
         if isinstance(child, Paragraph):
@@ -102,10 +104,33 @@ def _iter_paragraphs(container, _seen=None):
         elif isinstance(child, Table):
             for row in child.rows:
                 for cell in row.cells:
-                    if id(cell._tc) in seen:
+                    if cell._tc in seen:
                         continue
-                    seen.add(id(cell._tc))
+                    seen.add(cell._tc)
                     yield from _iter_paragraphs(cell, seen)
+
+
+def _accept_revisions(element) -> None:
+    """Режим правок и элементы управления содержимым: удалённое (w:del) убираем,
+    вставленное (w:ins) и содержимое w:sdt поднимаем на уровень выше — иначе
+    python-docx их не читает, и текст в них остаётся необезличенным."""
+    from docx.oxml.ns import qn
+    for d in list(element.iter(qn("w:del"), qn("w:moveFrom"))):
+        d.getparent().remove(d)
+    for tag in ("w:ins", "w:moveTo", "w:sdt"):
+        for w in list(element.iter(qn(tag))):
+            parent = w.getparent()
+            if parent is None:
+                continue
+            inner = w.find(qn("w:sdtContent")) if tag == "w:sdt" else w
+            if inner is None:
+                parent.remove(w)
+                continue
+            idx = parent.index(w)
+            for child in list(inner):
+                parent.insert(idx, child)
+                idx += 1
+            parent.remove(w)
 
 
 def _header_footer_parts(document):
@@ -135,6 +160,9 @@ def _header_footer_parts(document):
 def _load_docx(path: str) -> LoadedDoc:
     import docx
     document = docx.Document(path)
+    _accept_revisions(document.element)
+    for hf in _header_footer_parts(document):
+        _accept_revisions(hf._element)
     data = DocxData(document=document)
     parts = []
     pos = 0

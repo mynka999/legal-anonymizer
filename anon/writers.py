@@ -79,8 +79,8 @@ def _sanitize_package(path: str) -> None:
             elif name.endswith(".rels"):
                 data = re.sub(rb'<Relationship[^>]*Target="(?:/|\.\./)?(?:docProps/custom\.xml|customXml/[^"]*)"[^>]*/>',
                               b"", data)
-            elif re.match(r"word/(comments\w*|people)\.xml$", name):
-                data = re.sub(rb'(w15?:(?:author|initials|userId))="[^"]*"', rb'\1=""', data)
+            elif re.match(r"word/[^/]+\.xml$", name):
+                data = re.sub(rb'(w15?:(?:author|initials|userId|date))="[^"]*"', rb'\1=""', data)
             zout.writestr(item, data)
     shutil.move(tmp, path)
 
@@ -92,6 +92,7 @@ def _scan_package(path: str, entities) -> list[str]:
     runs, адреса связей URL-декодируются. Часть, которую не удалось разобрать, —
     тоже сигнал.
     """
+    import re
     import zipfile
     import xml.etree.ElementTree as ET
     W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -100,15 +101,28 @@ def _scan_package(path: str, entities) -> list[str]:
     found = set()
     with zipfile.ZipFile(path) as z:
         for name in z.namelist():
-            if not name.endswith((".xml", ".rels")):
+            low = name.lower()
+            if low.endswith((".png", ".jpg", ".jpeg", ".gif", ".bmp", ".emf", ".wmf",
+                             ".tif", ".tiff", ".svg", ".odttf", ".ttf")):
+                continue  # картинки и шрифты: текста нет
+            if not low.endswith((".xml", ".rels", ".vml")):
+                # встроенные объекты (Excel, OLE, altChunk) не проверить — сигнал
+                found.add(f"(встроенный объект не проверен: {name})")
                 continue
             try:
                 root = ET.fromstring(z.read(name))
             except ET.ParseError:
                 found.add(f"(не удалось проверить часть {name})")
                 continue
+            if re.search(r"word/(footnotes|endnotes|comments\w*)\.xml$", low) and \
+                    any((t.text or "").strip() for t in root.iter(W + "t")):
+                found.add(f"(сноски или примечания не обезличиваются: {name})")
+            if any(el.tag == W + "txbxContent" for el in root.iter()):
+                found.add(f"(надписи в документе не обезличиваются: {name})")
             chunks = []
             for el in root.iter():
+                if el.tail and el.tail.strip():
+                    chunks.append(el.tail)
                 if el.tag == W + "p":
                     chunks.append("".join(t.text or "" for t in el.iter(W + "t")))
                 for k, v in el.attrib.items():
