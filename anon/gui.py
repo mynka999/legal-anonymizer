@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import threading
 import tkinter as tk
 import traceback
@@ -175,7 +176,11 @@ class App(tk.Tk):
         self.progress.configure(maximum=len(paths), value=0)
         self.progress.pack(side="right", padx=8, pady=2)
         self.status.set("Загрузка моделей и анализ… (первый запуск занимает ~10 сек)")
+        # фоновый поток не трогает окно: кладёт события в очередь, а окно забирает
+        # их само (вызовы after() из чужого потока в Tk 9 теряются — анализ «висел»)
+        self._events = queue.Queue()
         threading.Thread(target=self._analyze_worker, daemon=True).start()
+        self.after(100, self._poll_events)
 
     def _analyze_worker(self):
         for i, fs in enumerate(self.files):
@@ -185,8 +190,21 @@ class App(tk.Tk):
             except Exception as e:
                 fs.error = str(e)
                 traceback.print_exc()
-            self.after(0, self._on_file_done, i)
-        self.after(0, self._on_analysis_done)
+            self._events.put(("file", i))
+        self._events.put(("done", None))
+
+    def _poll_events(self):
+        try:
+            while True:
+                kind, arg = self._events.get_nowait()
+                if kind == "file":
+                    self._on_file_done(arg)
+                else:
+                    self._on_analysis_done()
+                    return
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_events)
 
     def _on_file_done(self, i: int):
         self.progress.configure(value=i + 1)
@@ -390,7 +408,7 @@ class App(tk.Tk):
         except tk.TclError:
             messagebox.showinfo(APP_TITLE, "Сначала выделите текст в документе")
             return
-        fragment = fragment.strip()
+        fragment = self._clean_selection(fragment)
         if len(fragment) < 2:
             return
         etype = MANUAL_TYPES[self.manual_type.current()][0]
@@ -404,6 +422,9 @@ class App(tk.Tk):
                 clash = [x for x in fs.entities if x.overlaps(cand)]
                 if any(x.enabled for x in clash):
                     continue
+                # исключённая сущность под новой ручной больше не нужна
+                for x in clash:
+                    fs.entities.remove(x)
                 self.registry.assign(cand)
                 fs.entities.append(cand)
                 added += 1
@@ -416,6 +437,24 @@ class App(tk.Tk):
             messagebox.showinfo(
                 APP_TITLE,
                 "Не добавлено: фрагмент уже входит в найденную сущность.")
+
+    def _clean_selection(self, fragment: str) -> str:
+        """Выделение мышью: дотягиваем до границ слова и отрезаем знаки по краям."""
+        try:
+            start = self.text.count("1.0", tk.SEL_FIRST, "chars")[0]
+            stop = self.text.count("1.0", tk.SEL_LAST, "chars")[0]
+            full = self.current.loaded.text
+        except Exception:
+            return fragment.strip(" \t\n.,;:!?")
+
+        def is_word(ch: str) -> bool:
+            return ch.isalnum() or ch in "-_"
+
+        while start > 0 and is_word(full[start - 1]) and is_word(full[start]):
+            start -= 1
+        while stop < len(full) and stop > 0 and is_word(full[stop]) and is_word(full[stop - 1]):
+            stop += 1
+        return full[start:stop].strip(" \t\r\n.,;:!?()[]")
 
     # ---------------- сохранение ----------------
 
@@ -431,14 +470,14 @@ class App(tk.Tk):
                 initialdir=self.batch_folder)
             if not out_dir:
                 return
-            saved = []
+            saved, leaks = [], []
             for fs in ok_files:
                 out = writers.anon_output_path(fs.path, out_dir)
-                writers.save_anonymized(fs.loaded, fs.entities, out)
+                leaks += writers.save_anonymized(fs.loaded, fs.entities, out)
                 saved.append(out)
             map_path = os.path.join(out_dir, "_mapping.json")
             self._save_mapping(map_path, [fs.path for fs in ok_files], used_tags)
-            self._done_message(saved, map_path)
+            self._done_message(saved, map_path, leaks)
         else:
             fs = ok_files[0]
             default = writers.anon_output_path(fs.path)
@@ -449,19 +488,32 @@ class App(tk.Tk):
                 defaultextension=os.path.splitext(default)[1])
             if not out:
                 return
-            writers.save_anonymized(fs.loaded, fs.entities, out)
-            map_path = os.path.splitext(out)[0].replace(".anon", "") + ".mapping.json"
+            leaks = writers.save_anonymized(fs.loaded, fs.entities, out)
+            base = os.path.splitext(out)[0]
+            if base.lower().endswith(".anon"):
+                base = base[:-5]
+            map_path = base + ".mapping.json"
             self._save_mapping(map_path, [fs.path], used_tags)
-            self._done_message([out], map_path)
+            self._done_message([out], map_path, leaks)
 
     def _save_mapping(self, path: str, files: list[str], used_tags: set):
         mapping = self.registry.to_mapping(files)
         mapping["tags"] = {t: r for t, r in mapping["tags"].items() if t in used_tags}
         import json
-        with open(path, "w", encoding="utf-8") as f:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(mapping, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        # вкладка «Восстановление» работает с только что сохранённой таблицей
+        self._mapping_path = path
+        self._mapping = None
 
-    def _done_message(self, saved: list[str], map_path: str):
+    def _done_message(self, saved: list[str], map_path: str, leaks: list[str] = ()):
+        if leaks:
+            messagebox.showwarning(APP_TITLE, (
+                "Внимание: в сохранённом файле остались открытыми значения:\n\n"
+                + "\n".join(leaks[:20])
+                + "\n\nНе отправляйте файл в ИИ — проверьте и сохраните заново."))
         messagebox.showinfo(APP_TITLE, (
             f"Сохранено файлов: {len(saved)}\n\n"
             f"Таблица соответствий:\n{map_path}\n\n"
@@ -500,6 +552,7 @@ class App(tk.Tk):
 
         self._answer_path: str | None = None
         self._mapping: dict | None = None
+        self._mapping_path: str | None = None
         self._restored: str | None = None
 
     def _pick_answer(self):
@@ -518,12 +571,20 @@ class App(tk.Tk):
             return
         try:
             self._mapping = load_mapping(path)
+            self._mapping_path = path
         except Exception as e:
             messagebox.showerror(APP_TITLE, f"Не удалось прочитать файл соответствий:\n{e}")
             return
         self._try_restore()
 
     def _try_restore(self):
+        # таблицу перечитываем с диска: её могли пересохранить на первой вкладке
+        path = getattr(self, "_mapping_path", None)
+        if path and os.path.exists(path):
+            try:
+                self._mapping = load_mapping(path)
+            except Exception:
+                pass
         parts = []
         if self._answer_path:
             parts.append(os.path.basename(self._answer_path))
