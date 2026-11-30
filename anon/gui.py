@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import threading
 import tkinter as tk
 import traceback
@@ -175,7 +176,11 @@ class App(tk.Tk):
         self.progress.configure(maximum=len(paths), value=0)
         self.progress.pack(side="right", padx=8, pady=2)
         self.status.set("Загрузка моделей и анализ… (первый запуск занимает ~10 сек)")
+        # фоновый поток не трогает окно: кладёт события в очередь, а окно забирает
+        # их само (вызовы after() из чужого потока в Tk 9 теряются — анализ «висел»)
+        self._events = queue.Queue()
         threading.Thread(target=self._analyze_worker, daemon=True).start()
+        self.after(100, self._poll_events)
 
     def _analyze_worker(self):
         for i, fs in enumerate(self.files):
@@ -185,8 +190,21 @@ class App(tk.Tk):
             except Exception as e:
                 fs.error = str(e)
                 traceback.print_exc()
-            self.after(0, self._on_file_done, i)
-        self.after(0, self._on_analysis_done)
+            self._events.put(("file", i))
+        self._events.put(("done", None))
+
+    def _poll_events(self):
+        try:
+            while True:
+                kind, arg = self._events.get_nowait()
+                if kind == "file":
+                    self._on_file_done(arg)
+                else:
+                    self._on_analysis_done()
+                    return
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_events)
 
     def _on_file_done(self, i: int):
         self.progress.configure(value=i + 1)
