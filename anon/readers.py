@@ -91,17 +91,45 @@ def _load_text(path: str) -> LoadedDoc:
                      warnings=["Кодировка определена неточно, проверьте текст"])
 
 
-def _iter_paragraphs(container):
-    """Все параграфы: тело, таблицы (рекурсивно)."""
+def _iter_paragraphs(container, _seen=None):
+    """Все параграфы: тело, таблицы (рекурсивно). Объединённые ячейки — один раз."""
     from docx.table import Table
     from docx.text.paragraph import Paragraph
+    seen = set() if _seen is None else _seen
     for child in container.iter_inner_content():
         if isinstance(child, Paragraph):
             yield child
         elif isinstance(child, Table):
             for row in child.rows:
                 for cell in row.cells:
-                    yield from _iter_paragraphs(cell)
+                    if id(cell._tc) in seen:
+                        continue
+                    seen.add(id(cell._tc))
+                    yield from _iter_paragraphs(cell, seen)
+
+
+def _header_footer_parts(document):
+    """Колонтитулы всех видов (обычный, первой страницы, чётных страниц).
+
+    Пустой (связанный с предыдущим) колонтитул не трогаем: обращение к его тексту
+    в python-docx создаёт новую часть из шаблона — в собранном exe шаблонов
+    не было, и такие документы не открывались. Одна и та же часть — один раз.
+    """
+    out, seen = [], set()
+    for section in document.sections:
+        for hf in (section.header, section.first_page_header, section.even_page_header,
+                   section.footer, section.first_page_footer, section.even_page_footer):
+            try:
+                if hf.is_linked_to_previous:
+                    continue
+                part = hf.part
+            except Exception:
+                continue
+            if id(part) in seen:
+                continue
+            seen.add(id(part))
+            out.append(hf)
+    return out
 
 
 def _load_docx(path: str) -> LoadedDoc:
@@ -110,9 +138,7 @@ def _load_docx(path: str) -> LoadedDoc:
     data = DocxData(document=document)
     parts = []
     pos = 0
-    sources = [document]
-    for section in document.sections:
-        sources.extend([section.header, section.footer])
+    sources = [document] + _header_footer_parts(document)
     for src in sources:
         for para in _iter_paragraphs(src):
             data.paragraphs.append(para)
@@ -169,7 +195,9 @@ def collect_files(folder: str) -> list[str]:
     for name in sorted(os.listdir(folder)):
         p = os.path.join(folder, name)
         if os.path.isfile(p) and os.path.splitext(name)[1].lower() in SUPPORTED_EXT:
-            if ".anon" in name.lower() or name.startswith("~$"):
+            low = name.lower()
+            if (low.startswith("~$") or low.startswith(".")
+                    or ".anon." in low or ".restored." in low):
                 continue
             out.append(p)
     return out
